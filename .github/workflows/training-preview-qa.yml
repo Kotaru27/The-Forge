@@ -1,0 +1,59 @@
+name: Training preview browser QA
+on:
+  push:
+    branches: [demo-rebuild]
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: [logo, video, docs, links, ads]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --no-save playwright
+      - run: npx playwright install --with-deps chromium
+      - name: Run continuous exercise in Chromium
+        env:
+          TRAINING_TOOL: ${{ matrix.tool }}
+        run: |
+          node --input-type=module <<'JS'
+          import { chromium } from 'playwright';
+          import { createServer } from 'node:http';
+          import { readFileSync } from 'node:fs';
+          const source = readFileSync('index.html','utf8');
+          const demo = readFileSync('demo.html','utf8');
+          const embedded = JSON.parse(demo.match(/<script id="source" type="application\/json">([\s\S]*?)<\/script>/)[1]);
+          if(embedded.slice(0,source.lastIndexOf('</body>'))!==source.slice(0,source.lastIndexOf('</body>')))throw Error('Production snapshot differs');
+          const server=createServer((req,res)=>{res.writeHead(200,{'Content-Type':'text/html; charset=utf-8'});res.end(demo)});
+          await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+          const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+          try{
+            const page=await browser.newPage({viewport:{width:1440,height:900},reducedMotion:'reduce'});
+            const errors=[];
+            page.on('pageerror',e=>errors.push(e.message));
+            page.on('dialog',d=>d.dismiss());
+            await page.goto('http://127.0.0.1:'+server.address().port,{waitUntil:'domcontentloaded'});
+            await page.waitForFunction(()=>window.tkDemoPreview&&!document.getElementById('play').disabled,{timeout:60000});
+            await page.evaluate(()=>{const s=document.getElementById('speed');s.add(new Option('QA','100'));s.value='100';window.qaDocument=document.getElementById('workspace').contentDocument});
+            const steps=await page.evaluate(tool=>window.tkDemoPreview.steps.map((s,i)=>({i,tool:s.tool,title:s.title})).filter(s=>s.tool===tool),process.env.TRAINING_TOOL);
+            for(const step of steps){
+              const result=await page.evaluate(async i=>{await window.tkDemoPreview.run(i,false);return {state:window.tkDemoPreview.state,same:window.qaDocument===document.getElementById('workspace').contentDocument}},step.i);
+              if(!result.same)throw Error('Unexpected workspace reload');
+              if(result.state.error)throw Error(step.title+': '+result.state.error);
+              console.log('PASS '+step.title);
+            }
+            const first=steps[0];
+            await page.evaluate(async i=>{await window.tkDemoPreview.run(i,false)},first.i);
+            const seek=await page.evaluate(()=>window.tkDemoPreview.state);
+            if(seek.error)throw Error('Backward seek: '+seek.error);
+            if(errors.length)throw Error('Page errors: '+errors.join('; '));
+            console.log('PASS full exercise and backward seek: '+process.env.TRAINING_TOOL);
+          }finally{await browser.close();server.close()}
+          JS
